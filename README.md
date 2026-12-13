@@ -1,4 +1,23 @@
-# BUBT Annex Attendance Assistant — v1.4.0
+# BUBT Annex Attendance Assistant — v1.5.1
+
+## Auto Submit (v1.5.1)
+
+1. Open Annex New Attendance and sign into the assistant. Select Intake, Section and Course.
+2. Set From/To if needed (inclusive; either may be blank). With neither set, every saved date is included in review.
+3. Click **Auto Submit · Review first**. The review shows the exact date/period list and present/absent counts, with locally confirmed periods skipped and filled-only periods unchecked by default. Unknown values are blocked. Compare the list against official Annex history; the extension cannot query it.
+4. Check only periods that have not been submitted, acknowledge the review and click **Confirm & submit N periods**. Each period uses No. of Class = 1. No combined submissions in automatic mode.
+5. The assistant verifies the form, student roster and checkbox values, clicks the actual Annex Submit Attendance button once, and waits for a new visible success message. Only then does it reload and continue the next reviewed period. The final confirmed period ends the run.
+6. **Stop** prevents additional clicks, but an already sent request may still finish. If success is not recognized within 45 seconds, storage fails, the roster or source changes, or the page navigates before confirmation, the batch stops without retrying. Verify Annex before restarting. Native Annex confirmations are not bypassed.
+
+v1.5.1 restores the approved course and date range after each confirmed refresh. Transient query parameters on the same Annex New Attendance route no longer invalidate the batch; actual context changes still stop it and identify the changed fields. The assistant waits for the form to become ready before resuming.
+
+Keep the Annex tab open and do not submit the same course in another tab. The batch is tab-scoped and resumes only after a confirmed submission and an expected refresh; it does not resume after closing the tab, reauthentication or an ambiguous submission. Auto mode requires an exact matching roster and a uniquely identifiable Submit Attendance button. Manual Fill / Fill Next / manual submission remain available. No server changes or new browser permissions. The queue stores only course/date/period metadata, status and a compact change detector (not student attendance or credentials). Production Annex acceptance testing is still required.
+
+---
+
+## Historical v1.4.0 workflow
+
+The statements below describe the original manual workflow, which remains available independently of Auto Submit.
 
 This build replaces the old Excel-upload demo with a server-connected workflow.
 

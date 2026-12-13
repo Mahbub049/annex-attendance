@@ -79,6 +79,22 @@ async function requireAuth() {
   return auth;
 }
 
+function sanitizeAutoBatch(batch) {
+  if (!batch || typeof batch !== "object") return null;
+  const raw = batch.scope || {};
+  const scope = { username: String(raw.username || "").slice(0,160), courseId: String(raw.courseId || "").slice(0,160),
+    intake: String(raw.intake || "").slice(0,80), section: String(raw.section || "").slice(0,80), code: String(raw.code || "").slice(0,80),
+    from: String(raw.from || "").slice(0,10), to: String(raw.to || "").slice(0,10), path: String(raw.path || "").slice(0,500) };
+  const jobs = batch.jobs;
+  if (!Array.isArray(jobs) || !jobs.length || jobs.length > 400 || !["starting","filling","inflight","resume","completed","stopped"].includes(batch.stage) || !Number.isInteger(batch.index) || batch.index < 0 || batch.index > jobs.length) throw new Error("Invalid Auto Submit queue.");
+  const safeJobs = jobs.map(job => {
+    if (!job || typeof job.key !== "string" || !job.key || job.key.length > 200 || !/^\d{4}-\d{2}-\d{2}$/.test(job.date) || !/^\d+$/.test(job.period) || !/^[a-f0-9]{8}$/.test(job.fingerprint)) throw new Error("Invalid Auto Submit period.");
+    return {key:job.key,date:job.date,period:job.period,fingerprint:job.fingerprint};
+  });
+  if (new Set(safeJobs.map(job=>job.key)).size !== safeJobs.length) throw new Error("Duplicate Auto Submit period.");
+  return {scope,jobs:safeJobs,index:batch.index,stage:batch.stage,stopRequested:Boolean(batch.stopRequested),updatedAt:Number(batch.updatedAt)||0,message:String(batch.message||"").slice(0,500)};
+}
+
 async function handleRequest(message, sender) {
   switch (message?.type) {
     case "BAP_GET_UI_STATE": {
@@ -115,6 +131,7 @@ async function handleRequest(message, sender) {
         ),
         scrollTop: Math.max(0, Math.min(100000, Number(ui.scrollTop) || 0)),
         autoRefreshAfterSubmit: ui.autoRefreshAfterSubmit !== false,
+        autoBatch: sanitizeAutoBatch(ui.autoBatch),
       };
       await chrome.storage.session.set({ [key]: safe });
       return { saved: true };

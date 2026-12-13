@@ -23,11 +23,15 @@
     scrollTop: 0,
     pendingSubmit: null,
     reloadStarted: false,
+    autoBatch: null,
+    autoRunning: false,
+    attendanceRequest: 0,
   };
 
   // This is per-tab extension session state (not an Annex cookie or a Marks Portal token).
   // The session is reconstructed whenever Annex performs a full document navigation.
   let saveTimer = null;
+  let saveChain = Promise.resolve();
   let formMonitor = null;
   let successCheckTimer = null;
   const SAVE_DELAY_MS = 170;
@@ -88,18 +92,23 @@
       progressByCourse: state.progressByCourse,
       scrollTop: list?.scrollTop ?? state.scrollTop,
       autoRefreshAfterSubmit: state.autoRefreshAfterSubmit,
+      autoBatch: state.autoBatch,
     };
   }
 
-  async function persistUiStateNow() {
-    if (state.restoring) return;
+  async function persistUiStateNow({ strict = false } = {}) {
+    if (state.restoring) { if (strict) throw new Error("Workspace is still restoring."); return; }
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
     try {
-      await send("BAP_SET_UI_STATE", { state: getUiSnapshot() });
+      const snapshot = JSON.parse(JSON.stringify(getUiSnapshot()));
+      const task = saveChain.catch(() => {}).then(() => send("BAP_SET_UI_STATE", { state: snapshot }));
+      saveChain = task;
+      await task;
     } catch (error) {
       // A temporary storage error must never interrupt manual Annex attendance work.
       addLog(`Could not save drawer preferences: ${error?.message || error}`);
+      if (strict) throw error;
     }
   }
 
@@ -121,6 +130,7 @@
       state.progressByCourse = saved.progressByCourse && typeof saved.progressByCourse === "object" ? saved.progressByCourse : {};
       state.scrollTop = Math.max(0, Number(saved.scrollTop) || 0);
       state.autoRefreshAfterSubmit = saved.autoRefreshAfterSubmit !== false;
+      state.autoBatch = saved.autoBatch || null;
     } catch (_) {
       // The extension is still usable if persistent session storage is unavailable.
     }
@@ -183,7 +193,7 @@
     const courseId = String(state.selectedCourseId || "");
     if (!courseId) return;
     const courseProgress = { ...(state.progressByCourse[courseId] || {}) };
-    for (const session of sessions) courseProgress[String(session.key)] = "filled";
+    for (const session of sessions) { if (courseProgress[String(session.key)] !== "submitted") courseProgress[String(session.key)] = "filled"; }
     state.progressByCourse = { ...state.progressByCourse, [courseId]: courseProgress };
     state.pendingFill = { courseId, keys: sessions.map((session) => String(session.key)) };
     scheduleSaveUiState();
@@ -248,6 +258,7 @@
   async function confirmAnnexSubmission() {
     const pending = state.pendingSubmit;
     if (!pending || pending.confirmed || state.reloadStarted) return;
+    if (pending.auto) { await confirmAutoSubmission(pending); return; }
     if (Date.now() - pending.started > 45000) return;
     pending.confirmed = true;
     clearTimeout(pending.timer);
@@ -278,11 +289,18 @@
 
   function installAnnexSubmitMonitor() {
     document.addEventListener("click", (event) => {
+      if (state.autoRunning && event.isTrusted && !isExtensionNode(event.target)) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        return;
+      }
       if (isAnnexSubmitControl(event.target)) beginAnnexSubmitWatch();
       else if (state.panelOpen && !isExtensionNode(event.target)) {
         // Clicking the page away from Submit closes the drawer, as does the X button.
         togglePanel(false);
       }
+    }, true);
+    document.addEventListener("keydown", (event) => {
+      if (state.autoRunning && !isExtensionNode(event.target) && event.key === "Enter") { event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
     document.addEventListener("submit", (event) => {
       if (!isExtensionNode(event.target) && !state.pendingSubmit) beginAnnexSubmitWatch();
@@ -290,7 +308,7 @@
 
     formMonitor = new MutationObserver((mutations) => {
       if (!state.pendingSubmit) return;
-      if (mutations.some(isFreshSuccessMutation)) {
+      if (mutations.some(state.pendingSubmit.auto ? isFreshAutoSuccess : isFreshSuccessMutation)) {
         if (successCheckTimer) clearTimeout(successCheckTimer);
         successCheckTimer = setTimeout(confirmAnnexSubmission, 160);
       }
@@ -661,6 +679,288 @@
     }
   }
 
+
+  const AUTO_TIMEOUT_MS = 45000;
+  const AUTO_MAX_JOBS = 400;
+  const AUTO_MAX_RESUME_AGE = 120000;
+  const autoField = (id) => document.getElementById(id)?.value || "";
+  const selectedText = (el) => el?.tagName === "SELECT" ? txt(el.selectedOptions[0]?.textContent) : txt(el?.value);
+
+  function currentAutoScope() {
+    const course = getSelectedCourse();
+    return { username: String(state.profile?.username || ""), courseId: String(state.selectedCourseId),
+      intake: autoField("bap-intake-filter"), section: autoField("bap-section-filter"),
+      code: String(course?.code || ""), from: autoField("bap-date-from"), to: autoField("bap-date-to"), path: window.location.pathname + window.location.search };
+  }
+
+  // Only a compact change detector is persisted, never roster IDs or attendance values.
+  function autoFingerprint(session) {
+    let hash = 2166136261;
+    const input = JSON.stringify([session.key, session.date, session.period, sessionSignature(session)]);
+    for (let i = 0; i < input.length; i++) hash = Math.imul(hash ^ input.charCodeAt(i), 16777619);
+    return (hash >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function autoSessionSort(a, b) {
+    return a.date.localeCompare(b.date) || Number(a.period) - Number(b.period) || String(a.key).localeCompare(String(b.key));
+  }
+
+  // Annex can append or reorder query parameters during a normal submit/refresh.
+  // Relax only the known New Attendance route; never accept a different pg or path.
+  function sameAutoAnnexPage(approved, current) {
+    if (!approved || !current) return false;
+    try {
+      const a = new URL(approved, window.location.origin);
+      const b = new URL(current, window.location.origin);
+      if (a.origin !== window.location.origin || b.origin !== a.origin) return false;
+      const path = u => u.pathname.replace(/\/+$/, "") || "/";
+      const isAttendance = u => u.searchParams.getAll("pg").length === 1 && u.searchParams.get("pg") === "atten";
+      if (isAttendance(a) && isAttendance(b)) return path(a) === path(b);
+      return a.pathname === b.pathname && a.search === b.search;
+    } catch (_) { return false; }
+  }
+
+  function autoScopeChanges(scope, actual) {
+    const fields = { username: "teacher account", courseId: "course ID", intake: "intake", section: "section", code: "course code", from: "From date", to: "To date" };
+    const changed = Object.keys(fields).filter(key => actual[key] !== scope[key]).map(key => fields[key]);
+    if (!sameAutoAnnexPage(scope.path, actual.path)) changed.push("Annex page route");
+    return changed;
+  }
+
+  function validateAutoScope(scope) {
+    if (!scope.username || !scope.courseId || !scope.intake || !scope.section || !scope.code || !state.attendance) throw new Error("Select Intake, Section and Course, then load attendance first.");
+    if (scope.from && scope.to && scope.from > scope.to) throw new Error("The From date must not be later than the To date.");
+    const changed = autoScopeChanges(scope, currentAutoScope());
+    if (changed.length) throw new Error(`Auto Submit context changed: ${changed.join(", ")}. Review the queue again.`);
+    if (!["bap-intake-filter", "bap-section-filter", "bap-course-filter", "bap-date-from", "bap-date-to"].every(id => document.getElementById(id))) throw new Error("Attendance source controls are unavailable. Review the queue again.");
+    if (!scanForm().detected) throw new Error("Open Annex → New Attendance before Auto Submit.");
+    const course = getSelectedCourse();
+    if (!course || autoField("bap-course-filter") !== scope.courseId || txt(course.intake) !== scope.intake || txt(course.section) !== scope.section) throw new Error("Selected course does not match the reviewed course, intake and section.");
+  }
+
+  // A confirmed queue, not transient drawer defaults, supplies the restore values.
+  // This is used only for a fresh, successful continuation under the same teacher.
+  function getAutoRestoreSnapshot(saved, batch, username) {
+    if (!saved || !batch || batch.stage !== "resume" || batch.stopRequested || Date.now() - batch.updatedAt > AUTO_MAX_RESUME_AGE || !username || batch.scope.username !== username || saved.username !== username) return null;
+    const scope = batch.scope;
+    if (!sameAutoAnnexPage(scope.path, window.location.pathname + window.location.search)) return null;
+    return { ...saved, intake: scope.intake, section: scope.section, courseId: scope.courseId, dateFrom: scope.from, dateTo: scope.to };
+  }
+
+  function renderAutoControls() {
+    const start = document.getElementById("bap-auto-start");
+    const stop = document.getElementById("bap-auto-stop");
+    const progress = document.getElementById("bap-auto-progress");
+    if (start) start.disabled = state.busy || state.restoring || !state.attendance || !getFilteredSessions().length;
+    if (stop) { stop.hidden = !state.autoRunning; stop.disabled = Boolean(state.autoBatch?.stopRequested); stop.textContent = state.autoBatch?.stopRequested ? "Stopping…" : "Stop"; }
+    if (!progress) return;
+    const batch = state.autoBatch;
+    progress.hidden = !batch;
+    if (!batch) return;
+    const done = batch.index;
+    const job = batch.jobs[done];
+    const message = batch.message || (job ? `Next: ${job.date} · P${job.period}` : "All selected periods confirmed.");
+    progress.innerHTML = `<strong>${esc(batch.scope.code)} · ${esc(batch.stage === "completed" ? "Auto Submit complete" : batch.stage === "stopped" ? "Auto Submit stopped" : "Auto Submit in progress")} · ${done}/${batch.jobs.length} confirmed</strong><progress max="${batch.jobs.length || 1}" value="${done}"></progress><span>${esc(message)}</span>`;
+  }
+
+  function reviewAutoBatch() {
+    if (state.busy || state.restoring || state.autoRunning) return;
+    if (state.pendingSubmit) { setStatus("bad", "An Annex submission is still awaiting confirmation. Verify it before starting Auto Submit."); return; }
+    try {
+      const scope = currentAutoScope();
+      validateAutoScope(scope);
+      const sessions = [...getFilteredSessions()].sort(autoSessionSort);
+      if (!sessions.length) throw new Error("No saved attendance in the selected date range.");
+      if (sessions.length > AUTO_MAX_JOBS) throw new Error("Too many periods. Select a smaller date range (maximum 400 periods per run).");
+      if (new Set(sessions.map(s => String(s.key))).size !== sessions.length) throw new Error("Duplicate attendance session keys. Correct the source data first.");
+      const rows = sessions.map(session => ({ session, status: getSessionProgress(session.key), counts: sessionCounts(session), fingerprint: autoFingerprint(session) }));
+      document.getElementById("bap-auto-review")?.remove();
+      const review = document.createElement("div");
+      review.id = "bap-auto-review";
+      review.className = "bap-auto-review";
+      review.setAttribute("role", "dialog");
+      review.setAttribute("aria-modal", "true");
+      review.setAttribute("aria-label", "Review automatic attendance submission");
+      review.innerHTML = `<div class="bap-auto-review-card">
+        <h3>Review Auto Submit</h3><p>${esc(scope.code)} · Intake ${esc(scope.intake)} · Section ${esc(scope.section)}</p>
+        <div class="bap-auto-scope"><strong>${esc(!scope.from && !scope.to ? "All saved dates (no filter)" : `${scope.from || "Earliest saved date"} → ${scope.to || "Latest saved date"}`)}</strong><span>Inclusive date range · ${new Set(sessions.map(s=>s.date)).size} dates · ${sessions.length} periods</span></div>
+        <p>Only checked periods will be submitted, one at a time, oldest first. Locally confirmed submissions are skipped. Filled-only periods are unchecked because they may already be saved.</p>
+        <p class="bap-auto-warning">Verify against Annex if you submitted attendance earlier or in another tab. This extension cannot read the official submission history.</p>
+        <div class="bap-auto-review-list">${rows.map(({session,status,counts},i) => `<label class="bap-auto-review-row"><input type="checkbox" data-auto-row="${i}" ${status === "submitted" || counts.unknown || !counts.present && !counts.absent ? "disabled" : status === "filled" ? "" : "checked"}><span><strong>${esc(session.date)} · P${esc(session.period)}</strong><small>${counts.present} present · ${counts.absent} absent${counts.unknown ? ` · ${counts.unknown} unknown (blocked)` : ""}${status === "submitted" ? " · Already confirmed (skipped)" : status === "filled" ? " · Filled only — verify before including" : ""}</small></span></label>`).join("")}</div>
+        <label class="bap-auto-ack"><input type="checkbox" id="bap-auto-ack"> I verified the date range and selected periods have not already been submitted in Annex.</label>
+        <div class="bap-auto-review-footer"><button type="button" class="bap-btn" id="bap-auto-cancel">Cancel</button><button type="button" class="bap-btn bap-auto-primary" id="bap-auto-confirm" disabled>Confirm &amp; submit</button></div>
+      </div>`;
+      document.getElementById("bap-panel").appendChild(review);
+      const selected = () => [...review.querySelectorAll("[data-auto-row]:checked:not(:disabled)")].map(el => rows[Number(el.dataset.autoRow)]);
+      const update = () => { const n = selected().length; const button = review.querySelector("#bap-auto-confirm"); button.disabled = !n || !review.querySelector("#bap-auto-ack").checked; button.textContent = `Confirm & submit ${n} period${n===1?"":"s"}`; };
+      review.addEventListener("change", update);
+      review.querySelector("#bap-auto-cancel").addEventListener("click", () => review.remove());
+      review.querySelector("#bap-auto-confirm").addEventListener("click", async () => {
+        if (state.busy || state.pendingSubmit || state.autoRunning) return;
+        try {
+          validateAutoScope(scope);
+          const chosen = selected();
+          if (!chosen.length || !review.querySelector("#bap-auto-ack").checked) return;
+          const live = new Map(getFilteredSessions().map(s => [String(s.key),s]));
+          const jobs = chosen.map(({session,fingerprint}) => {
+            const current = live.get(String(session.key));
+            if (!current || autoFingerprint(current) !== fingerprint || getSessionProgress(session.key) === "submitted") throw new Error("Attendance changed since review. Open a new review.");
+            return { key: String(session.key), date: session.date, period: String(session.period), fingerprint };
+          });
+          review.remove();
+          state.autoBatch = { scope, jobs, index: 0, stage: "starting", stopRequested: false, updatedAt: Date.now(), message: "Preparing first period…" };
+          state.autoRunning = true;
+          setBusy(true);
+          await runAutoJob();
+        } catch (error) { review.remove(); if (state.autoRunning) await stopAutoBatch(error.message); else setStatus("bad",error.message); }
+      });
+      update();
+      review.querySelector("#bap-auto-cancel").focus();
+    } catch (error) { setStatus("bad", error.message); }
+  }
+
+  function strictAutoRoster(session, verifyChecked = false) {
+    const source = state.attendance.students || [];
+    const rows = extractAnnexStudents();
+    const map = new Map(source.map(student => [normId(student.roll), String(student.roll)]));
+    const rowIds = new Set(rows.map(row => row.key));
+    if (!source.length || map.size !== source.length || rows.length !== source.length || rowIds.size !== rows.length || rows.some(row => !map.has(row.key))) throw new Error("Marks Portal and Annex student lists do not match exactly. Review this period manually.");
+    for (const row of rows) {
+      const value = state.attendance.matrix?.[map.get(row.key)]?.[session.key];
+      if (typeof value !== "boolean" || !row.checkbox || row.checkbox.disabled || !row.checkbox.isConnected) throw new Error("Unknown attendance or unavailable checkbox. Review this period manually.");
+      if (verifyChecked && row.checkbox.checked !== value) throw new Error("Annex checkbox verification failed. Nothing was submitted for this period.");
+    }
+  }
+
+  function verifyAutoAnnex(scope, session) {
+    const c = scanForm().controls;
+    if (!scanForm().detected || normalizeCourseCode(selectedText(c.course)) !== normalizeCourseCode(scope.code) || normalizeSmallNumber(selectedText(c.intake)) !== normalizeSmallNumber(scope.intake) || normalizeSmallNumber(selectedText(c.section)) !== normalizeSmallNumber(scope.section) || c.date?.value !== session.date || normalizeSmallNumber(selectedText(c.period)) !== "1") throw new Error("Annex form selection does not match the reviewed course, date or class count.");
+    strictAutoRoster(session, true);
+  }
+
+  function findAutoSubmitControl() {
+    const table = findAttendanceTable()?.table;
+    if (!table) throw new Error("Attendance table was not found.");
+    const form = table.closest("form");
+    const candidates = annexElements('button, input[type="submit"], input[type="button"]').filter(el => {
+      const label = low(el.tagName === "INPUT" ? el.value : el.innerText || el.textContent);
+      const style = window.getComputedStyle(el);
+      return !el.disabled && el.getAttribute("aria-disabled") !== "true" && el.getClientRects().length && style.visibility !== "hidden" && /^(submit attendance|save attendance)$/.test(label) && (form ? form.contains(el) : (table.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+    });
+    if (candidates.length !== 1) throw new Error("Could not uniquely identify the visible Annex Submit Attendance button. No automatic click was made.");
+    return candidates[0];
+  }
+
+  function isFreshAutoSuccess(mutation) {
+    if (!isFreshSuccessMutation(mutation)) return false;
+    // Require a visible, positive attendance message, not a hidden template or a stale ancestor.
+    const candidates = mutation.type === "characterData" ? [mutation.target.parentElement] : [...mutation.addedNodes].flatMap(node => node.nodeType === Node.ELEMENT_NODE ? [node, ...node.querySelectorAll("div,p,span,small,td,strong,label")] : [node.parentElement]);
+    return candidates.some(el => el && el.isConnected && !isExtensionNode(el) && el.getClientRects().length && window.getComputedStyle(el).visibility !== "hidden" && successNodeInAnnex(el) && !/\b(?:not|failed|error|unsuccessful|could not)\b/i.test(txt(el.textContent)));
+  }
+
+  async function stopAutoBatch(message) {
+    if (!state.autoBatch) return;
+    if (state.pendingSubmit?.auto) { clearTimeout(state.pendingSubmit.timer); state.pendingSubmit = null; }
+    state.autoBatch.stage = "stopped";
+    state.autoBatch.message = message;
+    state.autoBatch.updatedAt = Date.now();
+    state.autoRunning = false;
+    setBusy(false);
+    setStatus("bad", message);
+    addLog(`Auto Submit stopped: ${message}`);
+    try { await persistUiStateNow({strict:true}); } catch (_) { setStatus("bad", `${message} Progress could not be saved; verify Annex before restarting.`); }
+    renderAutoControls();
+  }
+
+  function requestAutoStop() {
+    if (!state.autoRunning || !state.autoBatch) return;
+    state.autoBatch.stopRequested = true;
+    state.autoBatch.message = "Stop requested. An already clicked submission may finish; no further periods will be sent.";
+    renderAutoControls();
+    persistUiStateNow();
+  }
+
+  async function runAutoJob() {
+    const batch = state.autoBatch;
+    if (!batch || !state.autoRunning) return;
+    try {
+      if (batch.stopRequested) return await stopAutoBatch("Stopped by teacher before the next submission.");
+      validateAutoScope(batch.scope);
+      const job = batch.jobs[batch.index];
+      if (!job) throw new Error("No queued period found.");
+      const session = getFilteredSessions().find(s => String(s.key) === job.key);
+      if (!session || autoFingerprint(session) !== job.fingerprint || session.date !== job.date || String(session.period) !== job.period || getSessionProgress(job.key) === "submitted") throw new Error("Queued attendance changed or was already confirmed. Review again.");
+      batch.stage = "filling"; batch.updatedAt = Date.now(); batch.message = `Filling ${job.date} · P${job.period}…`;
+      renderAutoControls(); setStatus("working", batch.message);
+      await persistUiStateNow({strict:true});
+      await ensureBaseSelection(); await setDate(session.date); await setPeriod(1);
+      await sleep(600);
+      if (!await waitForStudentRows()) throw new Error("Annex student list did not load.");
+      validateAutoScope(batch.scope);
+      strictAutoRoster(session);
+      applyAttendanceSession(session);
+      await sleep(200);
+      verifyAutoAnnex(batch.scope, session);
+      if (batch.stopRequested) return await stopAutoBatch("Stopped by teacher before clicking Submit.");
+      state.activeSessionKey = session.key;
+      markSessionsFilled([session]); renderAttendanceList();
+      batch.stage = "inflight"; batch.updatedAt = Date.now(); batch.message = `Waiting for Annex confirmation: ${job.date} · P${job.period}`;
+      // Persist uncertainty BEFORE the click. A navigation/crash can never silently retry it.
+      await persistUiStateNow({strict:true});
+      if (batch.stopRequested) return await stopAutoBatch("Stopped by teacher before clicking Submit.");
+      validateAutoScope(batch.scope); verifyAutoAnnex(batch.scope, session);
+      const target = findAutoSubmitControl();
+      const pending = {auto:true, started:Date.now(), confirmed:false, fill:{courseId:batch.scope.courseId,keys:[job.key]}, timer:null};
+      pending.timer = setTimeout(() => { if (state.pendingSubmit === pending) stopAutoBatch(`No fresh Annex success confirmation for ${job.date} P${job.period}. Submission status is uncertain. Check Annex before retrying.`); }, AUTO_TIMEOUT_MS);
+      state.pendingSubmit = pending;
+      renderAutoControls(); setStatus("working",batch.message);
+      target.scrollIntoView({block:"center"});
+      target.click();
+    } catch (error) { await stopAutoBatch(error?.message || "Automatic submission stopped."); }
+  }
+
+  async function confirmAutoSubmission(pending) {
+    const batch = state.autoBatch;
+    if (!batch || !state.autoRunning || batch.stage !== "inflight" || pending.confirmed || Date.now()-pending.started > AUTO_TIMEOUT_MS) return;
+    pending.confirmed = true; clearTimeout(pending.timer); state.pendingSubmit = null;
+    markAnnexSubmissionConfirmed(pending);
+    batch.index += 1; batch.updatedAt = Date.now();
+    addLog(`Auto Submit: Annex confirmed ${batch.index}/${batch.jobs.length} periods.`);
+    if (batch.index === batch.jobs.length) {
+      batch.stage = "completed"; batch.message = "All reviewed periods confirmed by Annex.";
+      state.autoRunning = false; setBusy(false); setStatus("ok",batch.message);
+      try { await persistUiStateNow({strict:true}); } catch (_) { setStatus("bad","Annex confirmed all periods, but progress storage failed. Verify Annex before restarting."); }
+      renderAutoControls(); return;
+    }
+    if (batch.stopRequested) return await stopAutoBatch("Stopped by teacher after the current period was confirmed.");
+    batch.stage = "resume"; batch.message = "Confirmed. Refreshing Annex for the next period…";
+    renderAutoControls();
+    try {
+      await persistUiStateNow({strict:true});
+      if (batch.stopRequested) return await stopAutoBatch("Stopped by teacher after confirmation.");
+      state.reloadStarted = true;
+      window.location.reload();
+    } catch (error) { await stopAutoBatch(`Confirmed current period, but could not safely continue: ${error.message}`); }
+  }
+
+  async function resumeAutoBatch() {
+    const batch = state.autoBatch;
+    if (!batch) { renderAutoControls(); return; }
+    if (["completed","stopped"].includes(batch.stage)) { renderAutoControls(); return; }
+    if (batch.stage !== "resume" || batch.stopRequested || Date.now()-batch.updatedAt > AUTO_MAX_RESUME_AGE) return await stopAutoBatch("Auto Submit was interrupted. Check the last period in Annex before reviewing a new queue; no automatic retry was made.");
+    state.autoRunning = true;
+    togglePanel(true); setBusy(true);
+    try {
+      const changed = autoScopeChanges(batch.scope, currentAutoScope());
+      if (changed.length) throw new Error(`Cannot restore approved Auto Submit context: ${changed.join(", ")}. Review the queue again.`);
+      if (!state.attendance) throw new Error("Could not reload the reviewed course attendance. Review the queue again.");
+      if (!await waitFor(() => scanForm().detected, 10000)) throw new Error("Annex New Attendance form did not return after refresh. Review the queue again.");
+      if (batch.stopRequested) return await stopAutoBatch("Stopped by teacher before the next submission.");
+      addLog(`Restored approved course and date range; resuming at ${batch.index + 1}/${batch.jobs.length}.`);
+      await runAutoJob();
+    } catch (error) { await stopAutoBatch(error.message); }
+  }
+
   async function fillNextAttendance() {
     const sessions = getFilteredSessions();
     if (!sessions.length) {
@@ -696,9 +996,9 @@
   function setBusy(value) {
     state.busy = value;
     document.querySelectorAll("#bap-panel button, #bap-panel select, #bap-panel input").forEach((control) => {
-      if (control.id === "bap-close") return;
+      if (control.id === "bap-close" || control.id === "bap-auto-stop") return;
       if (value) {
-        control.dataset.bapDisabledBeforeBusy = control.disabled ? "1" : "0";
+        if (!Object.prototype.hasOwnProperty.call(control.dataset, "bapDisabledBeforeBusy")) control.dataset.bapDisabledBeforeBusy = control.disabled ? "1" : "0";
         control.disabled = true;
       } else if (Object.prototype.hasOwnProperty.call(control.dataset, "bapDisabledBeforeBusy")) {
         control.disabled = control.dataset.bapDisabledBeforeBusy === "1";
@@ -706,6 +1006,7 @@
       }
     });
     if (!value && state.attendance) renderAttendanceList();
+    renderAutoControls();
   }
 
   function setStatus(kind, message) {
@@ -795,8 +1096,16 @@
         state.expandedDates.clear();
         state.progressByCourse = {};
         state.pendingFill = null;
+        state.autoBatch = null;
+        if (state.busy) setBusy(false);
       }
-      refreshCourseFilters({ preserve: false, restore: sameUser ? saved : null });
+      const approvedRestore = getAutoRestoreSnapshot(saved, state.autoBatch, state.profile?.username);
+      if (approvedRestore) {
+        state.restoreSnapshot = approvedRestore;
+        restoreAppFields();
+        addLog("Restoring the confirmed Auto Submit course and date filters.");
+      }
+      refreshCourseFilters({ preserve: false, restore: sameUser ? (approvedRestore || saved) : null });
       if (state.selectedCourseId) {
         await loadAttendance(state.selectedCourseId, { preserveActive: true });
         const scroller = document.querySelector("#bap-body .bap-scroll");
@@ -811,7 +1120,10 @@
       state.restoring = false;
       state.restoreSnapshot = null;
       scheduleSaveUiState();
+      await resumeAutoBatch();
     } catch (error) {
+      state.restoring = false;
+      if (state.autoBatch?.stage === "resume") await stopAutoBatch(`Could not restore reviewed attendance: ${error.message}`);
       handleActionError(error, "Could not load courses.");
     } finally {
       state.restoring = false;
@@ -819,6 +1131,9 @@
   }
 
   async function loadAttendance(courseId, { preserveActive = false } = {}) {
+    const request = ++state.attendanceRequest;
+    state.attendance = null;
+    renderAttendanceList();
     if (!courseId) {
       state.attendance = null;
       state.selectedCourseId = "";
@@ -833,6 +1148,7 @@
     setStatus("working", "Loading attendance from Marks Portal…");
     try {
       const sheet = await send("BAP_GET_ATTENDANCE_SHEET", { courseId });
+      if (request !== state.attendanceRequest || String(state.selectedCourseId) !== String(courseId)) return;
       state.attendance = sheet;
       renderAttendanceSummary();
       renderAttendanceList();
@@ -840,6 +1156,7 @@
       setStatus("ok", count ? `${count} saved period attendance record(s) loaded. Pick any row to fill Annex, or use Fill Next Attendance.` : "This course does not have saved attendance yet.");
       addLog(`Loaded ${courseLabel(getSelectedCourse() || {})}: ${sheet?.students?.length || 0} students, ${count} sessions.`);
     } catch (error) {
+      if (request !== state.attendanceRequest || String(state.selectedCourseId) !== String(courseId)) return;
       state.attendance = null;
       renderAttendanceSummary();
       renderAttendanceList();
@@ -899,6 +1216,7 @@
 
     const sessions = getFilteredSessions();
     if (nextButton) nextButton.disabled = state.busy || !sessions.length;
+    renderAutoControls();
 
     if (!state.attendance) {
       wrap.innerHTML = `
@@ -1061,6 +1379,9 @@
         state.progressByCourse = {};
         state.pendingFill = null;
       }
+      // Reauthentication never silently restarts an unattended submission.
+      state.autoBatch = null;
+      state.busy = false;
       state.restoring = sameUser;
       renderApp();
       if (!sameUser) scheduleSaveUiState();
@@ -1094,6 +1415,7 @@
     state.activeSessionKey = "";
     state.progressByCourse = {};
     state.pendingFill = null;
+    state.autoBatch = null;
     state.log = [];
     state.restoreSnapshot = null;
     state.restoring = false;
@@ -1200,6 +1522,11 @@
             </div>
           </div>
 
+          <div class="bap-auto-actions">
+            <button id="bap-auto-start" class="bap-btn bap-auto-primary" type="button" disabled>Auto Submit · Review first</button>
+            <button id="bap-auto-stop" class="bap-btn bap-auto-stop" type="button" hidden>Stop</button>
+          </div>
+          <div id="bap-auto-progress" class="bap-auto-progress" hidden aria-live="polite"></div>
           <div id="bap-status" class="bap-state">Loading your courses…</div>
           <div class="bap-progress-hint"><span class="bap-hint-check">✓</span><span>Green checks remember filled periods across refresh. <strong>Filled ≠ submitted</strong> until Annex confirms success.</span></div>
           <div id="bap-attendance-list" class="bap-attendance-list"></div>
@@ -1212,7 +1539,7 @@
           </div>
           <div class="bap-manual-note">
             <span class="bap-manual-icon">✓</span>
-            <div><strong>Manual submit stays enabled</strong><small>Check Annex attendance and click its Submit button yourself. Never auto-submitted.</small></div>
+            <div><strong>Manual submit stays enabled</strong><small>Fill next remains manual. Auto Submit only runs after you review and confirm its queue.</small></div>
           </div>
 
           <details class="bap-debug">
@@ -1225,6 +1552,8 @@
     document.getElementById("bap-logout")?.addEventListener("click", logout);
     document.getElementById("bap-rescan")?.addEventListener("click", renderFormState);
     document.getElementById("bap-next")?.addEventListener("click", fillNextAttendance);
+    document.getElementById("bap-auto-start")?.addEventListener("click", reviewAutoBatch);
+    document.getElementById("bap-auto-stop")?.addEventListener("click", requestAutoStop);
     document.getElementById("bap-refresh-annex")?.addEventListener("click", () => refreshAnnex());
     document.getElementById("bap-auto-refresh")?.addEventListener("change", (event) => {
       state.autoRefreshAfterSubmit = Boolean(event.target.checked);
@@ -1272,6 +1601,7 @@
     renderAttendanceSummary();
     renderAttendanceList();
     renderLog();
+    if (state.restoring && state.autoBatch?.stage === "resume") setBusy(true);
   }
 
   function renderApp() {
@@ -1317,7 +1647,7 @@
           <div class="bap-head-copy">
             <div class="bap-kicker">BUBT · MARKS PORTAL</div>
             <div class="bap-title">Annex Attendance</div>
-            <p class="bap-sub">Fetch from Marks Portal. Fill Annex. Submit manually.</p>
+            <p class="bap-sub">Fetch from Marks Portal. Fill manually or review Auto Submit.</p>
           </div>
         </div>
         <div class="bap-head-actions">
@@ -1336,6 +1666,7 @@
   function togglePanel(open) {
     const panel = document.getElementById("bap-panel");
     if (!panel) return;
+    if (state.autoRunning && open !== true) return;
     state.panelOpen = open ?? panel.classList.contains("bap-hidden");
     panel.classList.toggle("bap-hidden", !state.panelOpen);
     if (state.panelOpen && state.profile) renderFormState();

@@ -1,3 +1,19 @@
+# v1.5.1 — Auto Submit continuation fix
+
+- Restore the confirmed queue’s exact intake, section, course and inclusive date filters after a successful submission and refresh.
+- Compare the New Attendance route rather than incidental query parameters; retain strict validation of teacher, course, intake, section, date range and final form/roster before each click.
+- Wait for Annex New Attendance controls to become ready on refresh; report specific mismatched fields if context changes.
+- Keep controls locked during restoration and preserve no-retry behavior for uncertain submissions.
+
+# v1.5.0 — Reviewed Auto Submit
+
+- Added date-filtered, chronological, period-by-period automatic submission with an explicit reviewed queue and teacher confirmation.
+- Skip locally confirmed submissions; filled-only periods require opt-in; block incomplete attendance.
+- Verify exact Annex roster, course/intake/section/date/class count and checkbox values before each click.
+- Persist the queue before clicking, advance only on a fresh visible success signal, and stop without retrying on uncertainty.
+- Stop control, confirmed-count progress, safe restoration after confirmed reloads, and no automatic restart after ambiguous navigation.
+- Preserve manual workflow and existing permissions.
+
 # v1.4.0 — Faster attendance workflow
 
 - Automatically scroll the Annex webpage to its manual Submit control after a successful fill (fallback to table bottom).

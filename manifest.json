@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "BUBT Annex Attendance Assistant",
-  "version": "1.4.0",
-  "description": "Premium BUBT Annex attendance assistant. Scrolls to Annex Submit, corrects individual period class count, and remembers filled/submitted progress across refresh.",
+  "version": "1.5.1",
+  "description": "BUBT Annex attendance assistant with reviewed, date-filtered Auto Submit and manual fill workflows.",
   "action": {
     "default_title": "BUBT Annex Attendance Assistant"
   },
