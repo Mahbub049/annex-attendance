@@ -1,3 +1,11 @@
+# v1.5.2 — Combined-section roster compatibility
+
+- Accept an official Annex roster that is a subset of the combined Marks Portal roster, matching by normalized student ID rather than equal counts.
+- Ignore extra Marks Portal students; stop before submitting if an Annex ID is absent, its attendance is unknown, or its checkbox cannot be verified. Preserve duplicate/empty-roster safeguards.
+- Show missing Annex IDs in the error and log the number of extra source students ignored.
+- Label review counts as full Marks Portal counts; validate unknown values only for Annex students before submission (periods with no known attendance are still blocked).
+- Preserve date filtering, reviewed queues, continuation, confirmation, and manual workflow.
+
 # v1.5.1 — Auto Submit continuation fix
 
 - Restore the confirmed queue’s exact intake, section, course and inclusive date filters after a successful submission and refresh.

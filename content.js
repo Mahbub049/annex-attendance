@@ -784,9 +784,9 @@
       review.innerHTML = `<div class="bap-auto-review-card">
         <h3>Review Auto Submit</h3><p>${esc(scope.code)} · Intake ${esc(scope.intake)} · Section ${esc(scope.section)}</p>
         <div class="bap-auto-scope"><strong>${esc(!scope.from && !scope.to ? "All saved dates (no filter)" : `${scope.from || "Earliest saved date"} → ${scope.to || "Latest saved date"}`)}</strong><span>Inclusive date range · ${new Set(sessions.map(s=>s.date)).size} dates · ${sessions.length} periods</span></div>
-        <p>Only checked periods will be submitted, one at a time, oldest first. Locally confirmed submissions are skipped. Filled-only periods are unchecked because they may already be saved.</p>
+        <p>Only checked periods will be submitted, one at a time, oldest first. Locally confirmed submissions are skipped. Filled-only periods are unchecked because they may already be saved. Counts below are for the full Marks Portal roster; only students in the selected Annex section will be submitted. Missing attendance for an Annex student will stop the batch.</p>
         <p class="bap-auto-warning">Verify against Annex if you submitted attendance earlier or in another tab. This extension cannot read the official submission history.</p>
-        <div class="bap-auto-review-list">${rows.map(({session,status,counts},i) => `<label class="bap-auto-review-row"><input type="checkbox" data-auto-row="${i}" ${status === "submitted" || counts.unknown || !counts.present && !counts.absent ? "disabled" : status === "filled" ? "" : "checked"}><span><strong>${esc(session.date)} · P${esc(session.period)}</strong><small>${counts.present} present · ${counts.absent} absent${counts.unknown ? ` · ${counts.unknown} unknown (blocked)` : ""}${status === "submitted" ? " · Already confirmed (skipped)" : status === "filled" ? " · Filled only — verify before including" : ""}</small></span></label>`).join("")}</div>
+        <div class="bap-auto-review-list">${rows.map(({session,status,counts},i) => `<label class="bap-auto-review-row"><input type="checkbox" data-auto-row="${i}" ${status === "submitted" || !counts.present && !counts.absent ? "disabled" : status === "filled" ? "" : "checked"}><span><strong>${esc(session.date)} · P${esc(session.period)}</strong><small>${counts.present} present · ${counts.absent} absent${counts.unknown ? ` · ${counts.unknown} unknown (checked against Annex before submit)` : ""}${status === "submitted" ? " · Already confirmed (skipped)" : status === "filled" ? " · Filled only — verify before including" : ""}</small></span></label>`).join("")}</div>
         <label class="bap-auto-ack"><input type="checkbox" id="bap-auto-ack"> I verified the date range and selected periods have not already been submitted in Annex.</label>
         <div class="bap-auto-review-footer"><button type="button" class="bap-btn" id="bap-auto-cancel">Cancel</button><button type="button" class="bap-btn bap-auto-primary" id="bap-auto-confirm" disabled>Confirm &amp; submit</button></div>
       </div>`;
@@ -824,12 +824,19 @@
     const rows = extractAnnexStudents();
     const map = new Map(source.map(student => [normId(student.roll), String(student.roll)]));
     const rowIds = new Set(rows.map(row => row.key));
-    if (!source.length || map.size !== source.length || rows.length !== source.length || rowIds.size !== rows.length || rows.some(row => !map.has(row.key))) throw new Error("Marks Portal and Annex student lists do not match exactly. Review this period manually.");
+    // Annex may contain only one official section of a combined Marks Portal roster.
+    // Validate the Annex roster as a subset, not as an equal-sized set.
+    if (!source.length || !rows.length) throw new Error("Marks Portal or Annex student list is empty. Review this period manually.");
+    if (map.size !== source.length || map.has("") || rowIds.size !== rows.length || rowIds.has("")) throw new Error("Duplicate or invalid student IDs in Marks Portal or Annex. Review this period manually.");
+    const missing = rows.filter(row => !map.has(row.key));
+    if (missing.length) throw new Error(`${missing.length} Annex student(s) not found in Marks Portal: ${missing.slice(0, 8).map(row => row.id).join(", ")}${missing.length > 8 ? ", …" : ""}. Review this period manually.`);
     for (const row of rows) {
       const value = state.attendance.matrix?.[map.get(row.key)]?.[session.key];
-      if (typeof value !== "boolean" || !row.checkbox || row.checkbox.disabled || !row.checkbox.isConnected) throw new Error("Unknown attendance or unavailable checkbox. Review this period manually.");
-      if (verifyChecked && row.checkbox.checked !== value) throw new Error("Annex checkbox verification failed. Nothing was submitted for this period.");
+      if (typeof value !== "boolean") throw new Error(`No valid Marks Portal attendance for Annex student ${row.id}. Review this period manually.`);
+      if (!row.checkbox || row.checkbox.disabled || !row.checkbox.isConnected) throw new Error(`Annex checkbox unavailable for student ${row.id}. Review this period manually.`);
+      if (verifyChecked && row.checkbox.checked !== value) throw new Error(`Annex checkbox verification failed for student ${row.id}. Nothing was submitted for this period.`);
     }
+    return { annexCount: rows.length, ignoredSourceCount: source.length - rows.length };
   }
 
   function verifyAutoAnnex(scope, session) {
@@ -897,7 +904,8 @@
       await sleep(600);
       if (!await waitForStudentRows()) throw new Error("Annex student list did not load.");
       validateAutoScope(batch.scope);
-      strictAutoRoster(session);
+      const roster = strictAutoRoster(session);
+      if (roster.ignoredSourceCount) addLog(`Annex roster: ${roster.annexCount} matched; ${roster.ignoredSourceCount} extra Marks Portal student(s) ignored.`);
       applyAttendanceSession(session);
       await sleep(200);
       verifyAutoAnnex(batch.scope, session);
